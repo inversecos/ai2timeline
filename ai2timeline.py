@@ -1282,6 +1282,15 @@ def find_profiles(path):
     return sorted(out)
 
 
+def chrome_roots():
+    """Google Chrome's own data folder for this OS (the default when no path is given)."""
+    home = os.path.expanduser("~")
+    cands = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "User Data"),
+             os.path.join(home, "Library", "Application Support", "Google", "Chrome"),
+             os.path.join(home, ".config", "google-chrome")]
+    return [c for c in cands if os.path.isdir(c)]
+
+
 def default_roots():
     home = os.path.expanduser("~")
     la, ra = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
@@ -1365,7 +1374,15 @@ def finalise(col, typing_history=False):
             empty = s["cleared"] or s["text"] == ""
             is_final = (not empty) and (nxt is None or nxt["cleared"] or nxt["text"] == "" or not nxt["text"].startswith(s["text"][:max(1, len(s["text"]) // 2)]))
             cur.append((s, empty, is_final))
-            if empty or (is_final and nxt is not None and not (nxt["cleared"] or nxt["text"] == "")):
+            if typing_history:
+                split = empty or (is_final and nxt is not None and not (nxt["cleared"] or nxt["text"] == ""))
+            else:
+                # one row per draft: a draft runs until the composer is empty again, or the text is
+                # replaced by something unrelated. Backspacing must not start a new draft.
+                unrelated = (not empty and nxt is not None and not nxt["cleared"] and nxt["text"] != ""
+                             and nxt["text"].lstrip()[:1].lower() != s["text"].lstrip()[:1].lower())
+                split = empty or unrelated
+            if split:
                 bursts.append(cur)
                 cur = []
         if cur:
@@ -1413,8 +1430,16 @@ def finalise(col, typing_history=False):
                     else:
                         emit(s, "draft_typing", "intermediate typing state")
             elif typed:
-                emit(typed[-1], "draft_final" if was_sent else "draft_typed",
-                     "final text of a draft; %d typing state%s recovered (--typing-history lists them); %s" % (len(typed), "" if len(typed) == 1 else "s", outcome))
+                # report the fullest text that was ever in the box, not what was left after backspacing
+                peak = max(typed, key=lambda x: (len(x["text"].strip()), x["seq"]))
+                if not was_sent and (platform, peak["text"].strip()) in sent:
+                    was_sent, outcome = True, "matches a recovered sent prompt"
+                edited = ""
+                if typed[-1]["text"].strip() != peak["text"].strip():
+                    edited = "; afterwards cut back to %d characters before the last recovered state" % len(typed[-1]["text"].strip())
+                emit(peak, "draft_final" if was_sent else "draft_typed",
+                     "longest recovered text of a draft%s; %d typing state%s recovered (--typing-history lists them); %s" % (
+                         edited, len(typed), "" if len(typed) == 1 else "s", outcome))
                 col.events[-1]["_n"] = len(typed)
                 one_per_draft.append(col.events[-1])
     # the same prompt is saved under several composer keys, and a lagging key can hold only its beginning:
@@ -1634,7 +1659,8 @@ def parse_tz(s):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ai2timeline", description="Reconstruct Claude and ChatGPT activity from Chromium profiles into a CSV timeline.")
-    ap.add_argument("paths", nargs="*", help="profile folder, 'User Data' folder, or any folder containing profiles (default: standard browser locations)")
+    ap.add_argument("paths", nargs="*", help="profile folder, 'User Data' folder, or any folder containing profiles (default: Google Chrome on this computer)")
+    ap.add_argument("--all-browsers", action="store_true", help="with no path: scan every browser found (Chrome, Edge, Brave, ...) and the Claude / ChatGPT desktop apps")
     ap.add_argument("-o", "--output", default="ai_timeline.csv", help="CSV file to write (default: ai_timeline.csv)")
     ap.add_argument("--jsonl", help="also write the events as JSON Lines")
     ap.add_argument("--tz", type=parse_tz, default="local", help="time zone for timestamp_local: local, UTC or +HH:MM (default: local)")
@@ -1652,7 +1678,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     tz = a.tz if not isinstance(a.tz, str) else parse_tz(a.tz)
 
-    roots = a.paths or default_roots()
+    roots = a.paths or (default_roots() if a.all_browsers else chrome_roots())
+    if not roots:
+        print("Google Chrome's data folder was not found; give a profile path or use --all-browsers", file=sys.stderr)
+        return 2
     profiles = []
     for r in roots:
         if not os.path.isdir(r):
@@ -1666,7 +1695,8 @@ def main(argv=None):
     for p in profiles:
         before = len(col.events)
         process_profile(p, col, dec, not a.no_cache)
-        print("scanned %s (%d raw items)" % (p, len(col.events) - before), file=sys.stderr)
+        if a.summary:
+            print("scanned %s (%d raw items)" % (p, len(col.events) - before), file=sys.stderr)
     events = finalise(col, a.typing_history)
     if a.recovered_only:
         events = [e for e in events if e["state"] != "current" or e["event_type"].startswith(("chat_deleted", "temp_chat", "draft_"))]
